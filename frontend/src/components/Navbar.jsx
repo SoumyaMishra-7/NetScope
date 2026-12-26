@@ -14,12 +14,12 @@ export default function Navbar({ onMenuClick }) {
         </button>
         <div className="hidden min-w-0 max-w-xl flex-1 items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-slate-400 md:flex">
           <Search size={16} className="text-cyan-200" />
-          Search packets, IPs, protocols, devices
+          Cloud Reliability & Network Diagnostics
         </div>
         <div className="flex items-center gap-3">
           <div className="hidden text-right sm:block">
             <p className="text-sm font-semibold text-white">Security Operations</p>
-            <p className="text-xs text-slate-400">Production workspace</p>
+            <p className="text-xs text-slate-400">Operator workspace</p>
           </div>
           <div className="grid h-10 w-10 place-items-center rounded-lg border border-cyan-300/30 bg-cyan-300/10 text-cyan-100">
             <ShieldCheck size={20} />
@@ -29,3 +29,4 @@ export default function Navbar({ onMenuClick }) {
     </header>
   );
 }
+
