@@ -1,274 +1,170 @@
-from __future__ import annotations
-
-import json
-import random
-import socket
-import time
+"""NetScope X reliability API; authenticated operator workspace."""
+import asyncio, hmac, json, os, time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional
-from urllib.parse import urlparse
-
-import requests
-import urllib3
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, Depends, Header, HTTPException, File, UploadFile, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
-from requests import Response
+from pydantic import BaseModel, Field
+import jwt
+from storage import db
+from probe import normalize_url, probe, TargetError, dns_comparison
+from monitoring import dashboard, uid, claim, run_claimed
+from analysis_engine import parse_logs, parse_pcap, MAX_BYTES
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-app = FastAPI(title="NetScope X API", version="2.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-PROTOCOLS = ["TCP", "UDP", "HTTP", "HTTPS", "DNS", "ICMP"]
-STATUSES = ["Healthy", "Warning", "Critical"]
-
-
-def build_mock_packets(count: int = 48) -> list[dict]:
-    packets: list[dict] = []
-    now = datetime.now(timezone.utc)
-
-    for index in range(count):
-        status = STATUSES[(index + (1 if index % 4 == 0 else 0)) % len(STATUSES)]
-        threat_score = 88 + index % 9 if status == "Critical" else 48 + index % 20 if status == "Warning" else 8 + index % 24
-        packets.append(
-            {
-                "id": f"pkt-{index + 1:04d}",
-                "ipAddress": f"10.{12 + index % 6}.{24 + index % 12}.{80 + index}",
-                "protocol": PROTOCOLS[index % len(PROTOCOLS)],
-                "status": status,
-                "latency": round(18 + random.random() * 170 + (95 if status == "Critical" else 0)),
-                "threatLevel": "High" if threat_score > 80 else "Medium" if threat_score > 45 else "Low",
-                "threatScore": threat_score,
-                "timestamp": (now - timedelta(minutes=index * 17)).isoformat(),
-                "device": {
-                    "name": ["Edge Gateway", "Core Switch", "API Node", "DNS Relay", "VPN Concentrator", "IoT Segment"][index % 6],
-                    "mac": f"A4:9D:{20 + index:02d}:7C:{50 + index:02d}:B{index % 9}",
-                    "zone": ["DMZ", "Production", "Branch", "Cloud", "Internal"][index % 5],
-                    "owner": ["Security Ops", "Platform", "Network Team"][index % 3],
-                },
-            }
-        )
-
-    return packets
-
-
-MOCK_PACKETS = build_mock_packets()
-
-
-def normalize_domain(domain: str) -> str:
-    value = (domain or "").strip()
-    if not value:
-        raise ValueError("Domain is required.")
-    if "://" in value:
-        value = urlparse(value).netloc or value
-    value = value.split("/")[0].strip()
-    if not value:
-        raise ValueError("Invalid domain format.")
+def secret():
+    value=os.environ.get('JWT_SECRET','')
+    if len(value)<32: raise HTTPException(503,'Configure JWT_SECRET (32+ characters)')
     return value
 
-
-def resolve_dns(domain: str) -> tuple[bool, Optional[str], Optional[str]]:
+def verify(token):
     try:
-        return True, socket.gethostbyname(domain), None
-    except socket.gaierror as exc:
-        return False, None, str(exc)
+        return jwt.decode(token,secret(),algorithms=['HS256'],issuer='netscope',audience='operator')
+    except jwt.PyJWTError: raise HTTPException(401,'Invalid or expired session')
 
+def auth(authorization: str=Header(default='')):
+    if not authorization.startswith('Bearer '): raise HTTPException(401,'Sign in required')
+    return verify(authorization[7:])
 
-def scan_port(ip_address: str, port: int, timeout: float = 1.5) -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+login_limits={}
+probe_limits={}
+def limit(bucket,key,seconds,max_count):
+    now=time.monotonic()
+    # Single API process limiter; production ingress must also rate limit.
+    for k in list(bucket):
+        if bucket[k][-1]<now-seconds: bucket.pop(k,None)
+    hits=[x for x in bucket.get(key,[]) if x>now-seconds]
+    if len(hits)>=max_count: raise HTTPException(429,'Too many requests')
+    bucket[key]=hits+[now]
+
+@asynccontextmanager
+async def lifespan(app):
+    db.init()
+    yield
+
+app=FastAPI(title='NetScope X Reliability API',version='3.0.0',lifespan=lifespan)
+origins=[x.strip() for x in os.environ.get('CORS_ORIGINS','http://localhost:5173,http://127.0.0.1:5173').split(',') if x.strip()]
+app.add_middleware(CORSMiddleware,allow_origins=origins,allow_methods=['GET','POST','DELETE','PATCH'],allow_headers=['Authorization','Content-Type'])
+
+class Login(BaseModel):
+    email:str=Field(max_length=254)
+    password:str=Field(max_length=256)
+
+@app.get('/')
+def root(): return {'service':'NetScope X','version':'3.0.0','docs':'/docs'}
+
+@app.get('/health')
+def health():
+    with db.transaction() as t: t.one('SELECT 1 AS healthy')
+    return {'status':'ok'}
+
+@app.post('/api/auth/login')
+def login(body:Login,request:Request):
+    limit(login_limits,request.client.host,300,12)
+    email=os.environ.get('OPERATOR_EMAIL','');password=os.environ.get('OPERATOR_PASSWORD','')
+    if not email or len(password)<12: raise HTTPException(503,'Configure operator credentials')
+    if not (hmac.compare_digest(body.email.lower().encode(),email.lower().encode()) & hmac.compare_digest(body.password.encode(),password.encode())):
+        raise HTTPException(401,'Invalid credentials')
+    now=datetime.now(timezone.utc)
+    token=jwt.encode({'sub':email,'iss':'netscope','aud':'operator','iat':now,'exp':now+timedelta(hours=1)},secret(),algorithm='HS256')
+    return {'token':token,'expires_in':3600}
+
+class Monitor(BaseModel):
+    name:str=Field(min_length=1,max_length=80)
+    url:str=Field(min_length=1,max_length=2048)
+    interval_s:int=Field(default=300,ge=300,le=86400)
+    public:bool=False
+
+@app.get('/api/dashboard')
+def get_dashboard(_=Depends(auth)): return dashboard()
+
+@app.post('/api/monitors',status_code=201)
+def create_monitor(body:Monitor,_=Depends(auth)):
+    try: url=normalize_url(body.url)
+    except TargetError as e: raise HTTPException(400,str(e))
+    mid=uid()
+    with db.transaction() as t:
+        if t.one('SELECT COUNT(*) AS n FROM ns_monitors')['n']>=50: raise HTTPException(409,'Monitor limit reached')
+        if t.one('SELECT id FROM ns_monitors WHERE url=?',(url,)): raise HTTPException(409,'Already monitored')
+        t.execute('INSERT INTO ns_monitors (id,name,url,interval_s,public,next_due) VALUES (?,?,?,?,?,?)',(mid,body.name,url,body.interval_s,int(body.public),time.time()))
+    return {'id':mid}
+
+@app.delete('/api/monitors/{mid}')
+def delete_monitor(mid:str,_=Depends(auth)):
+    with db.transaction() as t:
+        if not t.execute('DELETE FROM ns_monitors WHERE id=?',(mid,)).rowcount: raise HTTPException(404,'Monitor not found')
+    return {'deleted':True}
+
+@app.get('/api/monitors/{mid}/history')
+def history(mid:str,_=Depends(auth)):
+    with db.transaction() as t:
+        if not t.one('SELECT id FROM ns_monitors WHERE id=?',(mid,)): raise HTTPException(404,'Monitor not found')
+        rows=t.all('SELECT * FROM ns_checks WHERE monitor_id=? ORDER BY checked_at DESC LIMIT 500',(mid,))
+    return [{**r,'details':json.loads(r['details'])} for r in rows]
+
+@app.post('/api/monitors/{mid}/wake')
+def wake(mid:str,_=Depends(auth)):
+    row=claim(mid,wake=True)
+    if not row: raise HTTPException(409,'Unavailable, in progress, or five-minute cooldown')
+    return run_claimed(row,wake=True)
+
+@app.get('/api/status/{mid}')
+def public_status(mid:str):
+    with db.transaction() as t:
+        m=t.one('SELECT name FROM ns_monitors WHERE id=? AND public=1',(mid,))
+        if not m: raise HTTPException(404,'Status page not found')
+        latest=t.one('SELECT checked_at,ok FROM ns_checks WHERE monitor_id=? ORDER BY checked_at DESC LIMIT 1',(mid,))
+        return {**m,'latest':latest}
+
+@app.get('/analyze')
+def analyze(domain:str,_=Depends(auth)):
+    limit(probe_limits,'operator',60,6)
+    try: result=probe(domain)
+    except TargetError as e: raise HTTPException(400,str(e))
+    score=(40 if result['dns'] else 0)+(20 if result['tcp_connected'] else 0)+(30 if result['ok'] else 0)+(10 if result['ok'] and result['latency']<1000 else 0)
+    return {**result,'connectivity_score':score,'verdict':'Healthy' if result['ok'] else 'Unavailable / degraded'}
+
+@app.get('/api/dns-comparison')
+def compare_dns(domain:str,_=Depends(auth)):
+    limit(probe_limits,'operator',60,6)
+    try: return dns_comparison(domain)
+    except TargetError as e: raise HTTPException(400,str(e))
+
+@app.post('/api/uploads/{kind}')
+async def upload(kind:str,file:UploadFile=File(...),_=Depends(auth)):
+    if kind not in ('logs','pcap'): raise HTTPException(404,'Unsupported analysis')
     try:
-        return sock.connect_ex((ip_address, port)) == 0
-    except OSError:
-        return False
-    finally:
-        sock.close()
+        data=await file.read(MAX_BYTES+1)
+        if len(data)>MAX_BYTES: raise HTTPException(413,'Maximum upload is 5 MB')
+        summary=await asyncio.to_thread(parse_logs if kind=='logs' else parse_pcap,data)
+    except ValueError as e: raise HTTPException(400,str(e))
+    finally: await file.close()
+    filename=(file.filename or 'upload').replace('\\','/').split('/')[-1][:120]
+    iid=uid()
+    with db.transaction() as t:
+        t.execute('INSERT INTO ns_uploads VALUES (?,?,?,?,?)',(iid,kind,filename,time.time(),json.dumps(summary)))
+    return {'id':iid,'summary':summary}
 
+@app.get('/api/uploads')
+def uploads(_=Depends(auth)):
+    with db.transaction() as t:
+        return [{**r,'summary':json.loads(r['summary'])} for r in t.all('SELECT * FROM ns_uploads ORDER BY created DESC LIMIT 50')]
 
-def measure_latency(ip_address: str, ports: list[int]) -> Optional[float]:
-    for port in ports:
-        start = time.perf_counter()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        try:
-            if sock.connect_ex((ip_address, port)) == 0:
-                return round((time.perf_counter() - start) * 1000, 2)
-        except OSError:
-            continue
-        finally:
-            sock.close()
-    return None
+@app.get('/api/alerts')
+def alerts(_=Depends(auth)):
+    with db.transaction() as t: return t.all('SELECT id,message,created,sent FROM ns_alerts ORDER BY created DESC LIMIT 100')
 
-
-def build_http_result(success: bool, response: Optional[Response] = None, error: Optional[str] = None, warning: Optional[str] = None) -> Dict[str, Optional[object]]:
-    return {
-        "success": success,
-        "status_code": response.status_code if response else None,
-        "final_url": response.url if response else None,
-        "error": error,
-        "warning": warning,
-    }
-
-
-def check_http(domain: str) -> Dict[str, Optional[object]]:
-    last_error: Optional[str] = None
-    for url in (f"https://{domain}", f"http://{domain}"):
-        for method in ("HEAD", "GET"):
-            try:
-                response = requests.request(method, url, timeout=4, allow_redirects=True)
-                return build_http_result(True, response=response)
-            except requests.exceptions.SSLError:
-                try:
-                    response = requests.request(method, url, timeout=4, allow_redirects=True, verify=False)
-                    return build_http_result(True, response=response, warning="TLS validation failed locally; retried without verification.")
-                except requests.RequestException as exc:
-                    last_error = str(exc)
-            except requests.RequestException as exc:
-                last_error = str(exc)
-    return build_http_result(False, error=last_error)
-
-
-def compute_score(dns_success: bool, port_results: Dict[int, bool], http_success: bool, latency_ms: Optional[float]) -> int:
-    score = 0
-    if dns_success:
-        score += 40
-    if port_results.get(443):
-        score += 25
-    if port_results.get(80):
-        score += 15
-    if http_success:
-        score += 20
-    if latency_ms is not None and latency_ms < 120:
-        score += 10
-    return min(score, 100)
-
-
-def verdict_from_score(score: int) -> str:
-    if score >= 75:
-        return "Healthy"
-    if score >= 40:
-        return "Partial / Slow"
-    return "Not Reachable"
-
-
-@app.get("/")
-def root() -> dict:
-    return {"message": "NetScope X API is running.", "docs": "/docs"}
-
-
-@app.get("/analytics")
-def analytics() -> dict:
-    return {
-        "activeDevices": 284,
-        "networkHealth": 96,
-        "packetLoss": 0.7,
-        "activeConnections": 12482,
-        "systemLatency": 42,
-        "threatDetections": 17,
-        "protocolDistribution": [
-            {"name": "HTTPS", "value": 38, "color": "#2dd4bf"},
-            {"name": "TCP", "value": 24, "color": "#60a5fa"},
-            {"name": "DNS", "value": 16, "color": "#f8c471"},
-            {"name": "UDP", "value": 13, "color": "#a78bfa"},
-            {"name": "ICMP", "value": 9, "color": "#fb7185"},
-        ],
-        "trafficSeries": [
-            {"label": f"{minute}m", "inbound": 280 + random.randint(0, 240), "outbound": 180 + random.randint(0, 190), "blocked": 18 + random.randint(0, 64)}
-            for minute in range(1, 13)
-        ],
-    }
-
-
-@app.get("/packets")
-def packets(
-    protocol: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),
-    search: Optional[str] = Query(None),
-    sort: str = Query("timestamp"),
-) -> dict:
-    rows = MOCK_PACKETS
-    if protocol:
-        rows = [packet for packet in rows if packet["protocol"].lower() == protocol.lower()]
-    if status:
-        rows = [packet for packet in rows if packet["status"].lower() == status.lower()]
-    if search:
-        value = search.lower()
-        rows = [packet for packet in rows if value in json.dumps(packet).lower()]
-    rows = sorted(rows, key=lambda packet: packet.get(sort) or "", reverse=True)
-    return {"packets": rows, "total": len(rows)}
-
-
-@app.get("/packets/{packet_id}")
-def packet_detail(packet_id: str) -> dict:
-    packet = next((row for row in MOCK_PACKETS if row["id"] == packet_id), None)
-    if not packet:
-        raise HTTPException(status_code=404, detail="Packet not found")
-    return {"packet": packet}
-
-
-@app.get("/devices")
-def devices() -> dict:
-    return {
-        "devices": [
-            {"id": index + 1, "name": packet["device"]["name"], "ipAddress": packet["ipAddress"], "zone": packet["device"]["zone"], "status": packet["status"]}
-            for index, packet in enumerate(MOCK_PACKETS[:18])
-        ]
-    }
-
-
-@app.post("/logs")
-async def upload_logs(file: UploadFile = File(...)) -> dict:
-    if not file.filename.endswith((".txt", ".json")):
-        raise HTTPException(status_code=400, detail="Only .txt and .json logs are supported.")
-    content = await file.read()
-    size_factor = max(1, len(content) // 200)
-    return {
-        "fileName": file.filename,
-        "parsedRows": 800 + size_factor * 12,
-        "suspiciousActivity": 14 + size_factor % 31,
-        "failedRequests": 38 + size_factor % 68,
-        "riskScore": min(98, 55 + size_factor % 35),
-    }
-
-
-@app.get("/analyze")
-def analyze_domain(domain: str = Query(..., description="Domain name to analyze")) -> dict:
+@app.websocket('/ws')
+async def ws(websocket:WebSocket):
+    if websocket.headers.get('origin') not in origins:
+        await websocket.close(code=1008);return
+    await websocket.accept()
     try:
-        clean_domain = normalize_domain(domain)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    dns_success, resolved_ip, dns_error = resolve_dns(clean_domain)
-    ports_to_scan = [80, 443, 22, 8080]
-    port_results: Dict[int, bool] = {port: False for port in ports_to_scan}
-    latency_ms: Optional[float] = None
-    http_result = {"success": False, "status_code": None, "final_url": None, "error": None}
-
-    if dns_success and resolved_ip:
-        port_results = {port: scan_port(resolved_ip, port) for port in ports_to_scan}
-        latency_ms = measure_latency(resolved_ip, ports_to_scan)
-        http_result = check_http(clean_domain)
-
-    score = compute_score(dns_success, port_results, bool(http_result.get("success")), latency_ms)
-    return {
-        "domain": clean_domain,
-        "dns": {"success": dns_success, "resolved_ip": resolved_ip, "error": dns_error},
-        "ports": {str(port): {"open": is_open} for port, is_open in port_results.items()},
-        "http": http_result,
-        "latency_ms": latency_ms,
-        "connectivity_score": score,
-        "verdict": verdict_from_score(score),
-    }
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+        token=await asyncio.wait_for(websocket.receive_text(),timeout=5)
+        verify(token)
+        while True:
+            verify(token)
+            await websocket.send_json(await asyncio.to_thread(dashboard))
+            await asyncio.sleep(10)
+    except (HTTPException,asyncio.TimeoutError,WebSocketDisconnect,RuntimeError):
+        try: await websocket.close(code=1008)
+        except (RuntimeError,WebSocketDisconnect): pass

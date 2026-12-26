@@ -3,18 +3,18 @@ import { NavLink, useNavigate } from "react-router-dom";
 import { classNames } from "../utils/formatters";
 
 const links = [
-  { to: "/dashboard", label: "Dashboard", icon: Activity },
-  { to: "/analytics", label: "Analytics", icon: BarChart3 },
-  { to: "/packet/pkt-0001", label: "Packet Viewer", icon: Shield },
-  { to: "/upload", label: "Upload Logs", icon: UploadCloud },
-  { to: "/settings", label: "Settings", icon: Settings },
+  { to: "/dashboard", label: "Overview", icon: Activity },
+  { to: "/diagnostics", label: "Domain Analyzer", icon: Shield },
+  { to: "/traffic", label: "Traffic Analyzer", icon: BarChart3 },
+  { to: "/upload", label: "Log Analyzer", icon: UploadCloud },
+  { to: "/incidents", label: "Incidents & alerts", icon: Activity },
 ];
 
 export default function Sidebar({ collapsed, setCollapsed, mobileOpen, setMobileOpen }) {
   const navigate = useNavigate();
 
   const logout = () => {
-    localStorage.removeItem("netscope.auth");
+    sessionStorage.removeItem("netscope.token");
     navigate("/login");
   };
 
@@ -40,7 +40,7 @@ export default function Sidebar({ collapsed, setCollapsed, mobileOpen, setMobile
               {!collapsed ? (
                 <div className="min-w-0">
                   <h1 className="truncate text-lg font-semibold text-white">NetScope X</h1>
-                  <p className="text-xs text-slate-400">Network Analytics</p>
+                  <p className="text-xs text-slate-400">Cloud Reliability</p>
                 </div>
               ) : null}
             </div>
@@ -77,8 +77,8 @@ export default function Sidebar({ collapsed, setCollapsed, mobileOpen, setMobile
           <div className="mt-auto rounded-lg border border-white/10 bg-white/[0.04] p-3">
             {!collapsed ? (
               <>
-                <p className="text-sm font-medium text-white">Live Sensor Mesh</p>
-                <p className="mt-1 text-xs text-slate-400">284 devices streaming telemetry.</p>
+                <p className="text-sm font-medium text-white">Monitoring workspace</p>
+                <p className="mt-1 text-xs text-slate-400">Measured checks and diagnostics.</p>
               </>
             ) : null}
             <button
@@ -95,3 +95,4 @@ export default function Sidebar({ collapsed, setCollapsed, mobileOpen, setMobile
     </>
   );
 }
+
