@@ -77,3 +77,31 @@ def probe(raw):
         if connection: connection.close()
         result['latency']=round((time.monotonic()-start)*1000,2)
     return result
+
+def dns_comparison(raw):
+    """Compare explicitly configured recursive resolvers; not global propagation."""
+    from concurrent.futures import ThreadPoolExecutor
+    host=urlsplit(normalize_url(raw)).hostname
+    servers=list(dict.fromkeys(s.strip() for s in os.environ.get('DNS_RESOLVERS','').split(',') if s.strip()))[:4]
+    if not servers:
+        return {'host':host,'observations':[],'note':'Configure DNS_RESOLVERS for independent recursive resolver comparison.'}
+    import dns.resolver
+    def query(server):
+        try:
+            addr=ipaddress.ip_address(server)
+            if not addr.is_global or addr.is_multicast: raise ValueError()
+            resolver=dns.resolver.Resolver(configure=False)
+            resolver.nameservers=[server];resolver.timeout=2;resolver.lifetime=3
+            records={}
+            for kind in ('A','AAAA'):
+                try:
+                    response=resolver.resolve(host,kind,raise_on_no_answer=False)
+                    records[kind]={'answers':sorted(str(r) for r in response),'ttl':response.rrset.ttl if response.rrset else None}
+                except Exception as e:
+                    records[kind]={'error':type(e).__name__}
+            return {'resolver':server,'records':records}
+        except ValueError:
+            return {'resolver':server,'error':'invalid public resolver'}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        observations=list(pool.map(query,servers))
+    return {'host':host,'observations':observations,'note':'Resolver snapshots may differ due to cache, CDN or geo-routing; not proof of worldwide propagation.'}

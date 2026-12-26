@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import jwt
 from storage import db
-from probe import normalize_url, probe, TargetError
+from probe import normalize_url, probe, TargetError, dns_comparison
 from monitoring import dashboard, uid, claim, run_claimed
 from analysis_engine import parse_logs, parse_pcap, MAX_BYTES
 
@@ -122,6 +122,12 @@ def analyze(domain:str,_=Depends(auth)):
     except TargetError as e: raise HTTPException(400,str(e))
     score=(40 if result['dns'] else 0)+(20 if result['tcp_connected'] else 0)+(30 if result['ok'] else 0)+(10 if result['ok'] and result['latency']<1000 else 0)
     return {**result,'connectivity_score':score,'verdict':'Healthy' if result['ok'] else 'Unavailable / degraded'}
+
+@app.get('/api/dns-comparison')
+def compare_dns(domain:str,_=Depends(auth)):
+    limit(probe_limits,'operator',60,6)
+    try: return dns_comparison(domain)
+    except TargetError as e: raise HTTPException(400,str(e))
 
 @app.post('/api/uploads/{kind}')
 async def upload(kind:str,file:UploadFile=File(...),_=Depends(auth)):

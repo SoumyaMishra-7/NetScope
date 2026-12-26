@@ -53,9 +53,21 @@ def alert(t,mid,message):
     t.execute('INSERT INTO ns_alerts (id,message,created) VALUES (?,?,?)',(uid(),message,time.time()))
 
 def run_claimed(row,wake=False):
-    try: result=probe(row['url'])
-    except TargetError:
-        result={'ok':False,'status':None,'latency':None,'reason':'blocked_target'}
+    started=time.monotonic()
+    attempts=[]
+    for attempt in range(3 if wake else 1):
+        try: result=probe(row['url'])
+        except TargetError:
+            result={'ok':False,'status':None,'latency':None,'reason':'blocked_target'}
+        attempts.append({'attempt':attempt+1,'ok':result['ok'],'reason':result['reason'],'latency_ms':result['latency']})
+        if result['ok'] or result['reason'] in ('blocked_target','tls_failure','dns_failure') or not wake:
+            break
+        if attempt<2:
+            time.sleep(2)
+    if wake:
+        result['wake_attempts']=attempts
+        result['wake_observation_ms']=round((time.monotonic()-started)*1000,2)
+        result['wake_recovery_observed']=bool(result['ok'] and len(attempts)>1)
     return record(row,result,wake)
 
 def run_due(max_count=10):

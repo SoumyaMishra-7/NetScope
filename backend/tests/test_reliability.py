@@ -54,6 +54,15 @@ class ReliabilityTests(unittest.TestCase):
         with patch('monitoring.probe',return_value={'ok':True,'status':200,'latency':50,'reason':'healthy'}):
             self.assertEqual(self.client.post('/api/monitors/'+mid+'/wake',headers=self.headers).status_code,200)
             self.assertEqual(self.client.post('/api/monitors/'+mid+'/wake',headers=self.headers).status_code,409)
+    def test_wake_records_readiness_attempts(self):
+        mid=self.monitor()
+        fail={'ok':False,'status':503,'latency':10,'reason':'http_503'}
+        good={'ok':True,'status':200,'latency':20,'reason':'healthy'}
+        with patch('monitoring.probe',side_effect=[fail,good]), patch('monitoring.time.sleep'):
+            response=self.client.post('/api/monitors/'+mid+'/wake',headers=self.headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(len(response.json()['wake_attempts']),2)
+        self.assertTrue(response.json()['wake_recovery_observed'])
     def test_logs_and_upload(self):
         data=b'ERROR timeout\n200 OK\n401 failed login'
         result=parse_logs(data)
@@ -75,6 +84,11 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/monitors',headers=self.headers,json={'name':'Dup','url':'https://example.com/health'}).status_code,409)
         with db.transaction() as sql: sql.execute('UPDATE ns_monitors SET public=0 WHERE id=?',(mid,))
         self.assertEqual(self.client.get('/api/status/'+mid).status_code,404)
+    def test_dns_comparison_no_resolvers(self):
+        with patch.dict(os.environ,{'DNS_RESOLVERS':''}):
+            r=self.client.get('/api/dns-comparison?domain=example.com',headers=self.headers)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json()['observations'],[])
     def test_probe_api_no_unapproved_host(self):
         self.assertEqual(self.client.get('/analyze?domain=https://unapproved.example',headers=self.headers).status_code,400)
 
